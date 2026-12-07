@@ -17,6 +17,7 @@ const ROLES = [
   ["finance", "finance"],
   ["origin", "alpha"],
   ["origin", "beta"],
+  ["origin", "gamma"],
   ["station", "gd-main"],
   ["station", "gd-spare"],
   ["station", "hk-main"],

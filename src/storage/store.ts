@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { conflict, invariant } from "../shared/errors.js";
 import { fingerprint } from "../shared/values.js";
-import { SCHEMA, VERSION } from "./schema.js";
+import { MIGRATION_1_TO_2, SCHEMA, VERSION } from "./schema.js";
 
 export interface Action<T> {
   subject: string;
@@ -23,6 +23,9 @@ export class Store {
         invariant(typeof row?.user_version === "number", "数据库版本不可读");
         if (row.user_version === 0) {
           this.db.exec(SCHEMA);
+          this.db.exec(`PRAGMA user_version=${VERSION}`);
+        } else if (row.user_version === 1) {
+          this.db.exec(MIGRATION_1_TO_2);
           this.db.exec(`PRAGMA user_version=${VERSION}`);
         } else if (row.user_version !== VERSION) {
           throw new Error(`数据库版本 ${row.user_version} 不兼容`);

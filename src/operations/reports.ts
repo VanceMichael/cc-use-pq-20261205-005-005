@@ -1,8 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { FleetCatalog } from "../network/catalog.js";
-import { clearingDay } from "../finance/clearing.js";
 import { conflict } from "../shared/errors.js";
-import { DAY, safeAdd } from "../shared/values.js";
+import { DAY, clearingDay, safeAdd } from "../shared/values.js";
+import type { Currency } from "../shared/values.js";
 
 interface ReturnLine {
   id: string;
@@ -13,6 +13,31 @@ interface ReturnLine {
   damage: number;
   fee: number | null;
   statementId: string | null;
+  disputeId: string | null;
+}
+
+interface CorrectionLine {
+  id: string;
+  disputeId: string;
+  rentalId: string;
+  returnId: string;
+  sourceStatementId: string | null;
+  originId: string;
+  hostId: string;
+  currency: Currency;
+  round: number;
+  baseFee: number;
+  agreedFee: number;
+  delta: number;
+  direction: string;
+  issuedAt: number;
+  periodStart: number;
+}
+
+interface CorrectionTotal {
+  currency: Currency;
+  count: number;
+  delta: number;
 }
 
 interface StationSummary {
@@ -39,10 +64,58 @@ export class OperationReports {
 
   private acceptedReturns(operatorId: string, start: number, end: number): ReturnLine[] {
     return this.db.prepare(`SELECT t.rental_id AS id,t.station_id AS stationId,t.host_id AS hostId,
-        r.origin_id AS originId,t.received_at AS time,t.damage,a.fee,a.statement_id AS statementId
+        r.origin_id AS originId,t.received_at AS time,t.damage,a.fee,a.statement_id AS statementId,
+        (SELECT d.id FROM fee_disputes d WHERE d.accrual_id=t.rental_id
+          AND d.status IN ('open','agreed') ORDER BY d.opened_at DESC,d.id DESC LIMIT 1) AS disputeId
       FROM returns t JOIN rentals r ON r.id=t.rental_id LEFT JOIN accruals a ON a.rental_id=r.id
       WHERE t.received_at>=? AND t.received_at<? AND (r.origin_id=? OR t.host_id=?)
-      ORDER BY t.received_at,t.rental_id`).all(start, end, operatorId, operatorId) as unknown as ReturnLine[];
+      ORDER BY t.received_at,t.rental_id`).all(start, end, operatorId, operatorId)
+      .map(row => {
+        const record = row as Record<string, unknown>;
+        return {
+          ...record,
+          time: Number(record.time),
+          damage: Number(record.damage),
+          fee: record.fee === null ? null : Number(record.fee),
+          disputeId: record.disputeId === null ? null : String(record.disputeId),
+        } as ReturnLine;
+      });
+  }
+
+  private correctionLines(operatorId: string, start: number): CorrectionLine[] {
+    const rows = this.db.prepare(`SELECT id,dispute_id AS disputeId,accrual_id AS rentalId,return_id AS returnId,
+        source_statement_id AS sourceStatementId,origin_id AS originId,host_id AS hostId,currency,round,
+        base_fee AS baseFee,agreed_fee AS agreedFee,delta,direction,issued_at AS issuedAt,period_start AS periodStart
+      FROM fee_corrections WHERE period_start=? AND (origin_id=? OR host_id=?) ORDER BY issued_at,id`)
+      .all(start, operatorId, operatorId) as Record<string, unknown>[];
+    return rows.map(row => ({
+      id: String(row.id),
+      disputeId: String(row.disputeId),
+      rentalId: String(row.rentalId),
+      returnId: String(row.returnId),
+      sourceStatementId: row.sourceStatementId === null ? null : String(row.sourceStatementId),
+      originId: String(row.originId),
+      hostId: String(row.hostId),
+      currency: String(row.currency) as Currency,
+      round: Number(row.round),
+      baseFee: Number(row.baseFee),
+      agreedFee: Number(row.agreedFee),
+      delta: Number(row.delta),
+      direction: String(row.direction),
+      issuedAt: Number(row.issuedAt),
+      periodStart: Number(row.periodStart),
+    }));
+  }
+
+  private correctionTotals(corrections: CorrectionLine[]): CorrectionTotal[] {
+    const groups = new Map<Currency, CorrectionTotal>();
+    for (const correction of corrections) {
+      const group = groups.get(correction.currency) ?? { currency: correction.currency, count: 0, delta: 0 };
+      group.count += 1;
+      group.delta = safeAdd(group.delta, correction.delta);
+      groups.set(correction.currency, group);
+    }
+    return [...groups.values()].sort((left, right) => left.currency.localeCompare(right.currency));
   }
 
   private counterReceipts(operatorId: string, start: number, end: number) {
@@ -109,6 +182,7 @@ export class OperationReports {
     const operator = this.fleet.getOperator(operatorId);
     const end = start + DAY;
     const returns = this.acceptedReturns(operatorId, start, end);
+    const corrections = this.correctionLines(operatorId, start);
     const transfer = this.db.prepare(`SELECT id,status,device_id AS deviceId,from_station AS source,
         destination,handed_at AS handedAt,received_at AS receivedAt
       FROM transfers WHERE owner_id=? AND
@@ -122,6 +196,8 @@ export class OperationReports {
       stations: this.stations(operator.id, returns),
       returns,
       debits: this.partnerDebits(operator.id, returns),
+      corrections,
+      correctionTotals: this.correctionTotals(corrections),
       counter: this.counterReceipts(operator.id, start, end),
       transfer,
     };

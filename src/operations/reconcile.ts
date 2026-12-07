@@ -100,11 +100,71 @@ export class Reconciliation {
     const open = this.db.prepare("SELECT COUNT(*) AS total FROM rentals r LEFT JOIN returns t ON t.rental_id=r.id WHERE t.id IS NULL").get();
     const pending = this.db.prepare("SELECT COUNT(*) AS total FROM accruals WHERE fee IS NULL").get();
     const transit = this.db.prepare("SELECT COUNT(*) AS total FROM transfers WHERE status='transit'").get();
-    return { operators, openRentals: Number(open?.total), pendingRates: Number(pending?.total), transit: Number(transit?.total) };
+    const openDisputes = this.db.prepare("SELECT COUNT(*) AS total FROM fee_disputes WHERE status IN ('open','agreed')").get();
+    const corrections = this.db.prepare("SELECT COUNT(*) AS total FROM fee_corrections").get();
+    return {
+      operators,
+      openRentals: Number(open?.total),
+      pendingRates: Number(pending?.total),
+      transit: Number(transit?.total),
+      openDisputes: Number(openDisputes?.total),
+      corrections: Number(corrections?.total),
+    };
+  }
+
+  private disputeFindings(): Finding[] {
+    const findings: Finding[] = [];
+    const badCorrections = this.db.prepare(`SELECT c.id,c.delta,c.agreed_fee AS agreedFee,c.base_fee AS baseFee,
+        c.direction,c.dispute_id AS disputeId,d.status,d.correction_id AS disputeCorrection
+      FROM fee_corrections c JOIN fee_disputes d ON d.id=c.dispute_id
+      WHERE c.delta<>c.agreed_fee-c.base_fee
+        OR (c.delta<0 AND c.direction<>'reduce')
+        OR (c.delta>0 AND c.direction<>'increase')
+        OR (c.delta=0 AND c.direction<>'none')
+        OR d.status<>'confirmed' OR d.correction_id<>c.id`).all() as Record<string, unknown>[];
+    for (const row of badCorrections) {
+      findings.push({
+        category: "correction_consistency",
+        subject: String(row.id),
+        evidence: { ...row },
+      });
+    }
+    const orphanConfirmed = this.db.prepare(`SELECT d.id,d.correction_id AS correctionId
+      FROM fee_disputes d LEFT JOIN fee_corrections c ON c.id=d.correction_id
+      WHERE d.status='confirmed' AND c.id IS NULL`).all() as Record<string, unknown>[];
+    for (const row of orphanConfirmed) {
+      findings.push({
+        category: "dispute_without_correction",
+        subject: String(row.id),
+        evidence: { correctionId: row.correctionId },
+      });
+    }
+    const duplicateActive = this.db.prepare(`SELECT accrual_id AS rentalId,count(*) AS total
+      FROM fee_disputes WHERE status IN ('open','agreed') GROUP BY accrual_id HAVING count(*)>1`).all() as
+      Record<string, unknown>[];
+    for (const row of duplicateActive) {
+      findings.push({
+        category: "dispute_double_pending",
+        subject: String(row.rentalId),
+        evidence: { active: Number(row.total) },
+      });
+    }
+    const brokenLinks = this.db.prepare(`SELECT c.id FROM fee_corrections c
+      LEFT JOIN accruals a ON a.rental_id=c.accrual_id
+      WHERE a.rental_id IS NULL OR a.origin_id<>c.origin_id OR a.host_id<>c.host_id OR a.currency<>c.currency`).all();
+    for (const row of brokenLinks) {
+      findings.push({ category: "correction_link", subject: String((row as Record<string, unknown>).id), evidence: {} });
+    }
+    return findings;
   }
 
   audit() {
-    const issues = [...this.deviceFindings(), ...this.refundFindings(), ...this.clearingFindings()];
+    const issues = [
+      ...this.deviceFindings(),
+      ...this.refundFindings(),
+      ...this.clearingFindings(),
+      ...this.disputeFindings(),
+    ];
     return {
       ...this.counts(),
       valid: issues.length === 0,

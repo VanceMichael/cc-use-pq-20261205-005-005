@@ -4,6 +4,15 @@ import { FleetCatalog, deviceInput, inspectionInput, modeInput, operatorInput, s
 import { RoamingRules, agreementInput, rateInput } from "../network/agreements.js";
 import { Billing, tariffInput } from "../finance/charges.js";
 import { ClearingDesk, acknowledgeInput, closeInput } from "../finance/clearing.js";
+import {
+  DisputeDesk,
+  cancelDisputeInput,
+  confirmDisputeInput,
+  openDisputeInput,
+  opinionInput,
+  requirePartyActor,
+  withdrawOpinionInput,
+} from "../finance/disputes.js";
 import { RentalDesk, borrowInput, paymentInput, returnInput } from "../rentals/lifecycle.js";
 import { ClaimsOffice, openClaimInput, resolveClaimInput } from "../operations/claims.js";
 import { TransferOffice, cancelTransferInput, handoverInput, receiveTransferInput, requestTransferInput } from "../operations/transfers.js";
@@ -12,7 +21,7 @@ import { Reconciliation } from "../operations/reconcile.js";
 import { Store } from "../storage/store.js";
 import type { Action } from "../storage/store.js";
 import { MAX_EPOCH, fields, id, optionalId } from "../shared/values.js";
-import { missing, ServiceError } from "../shared/errors.js";
+import { forbidden, missing, ServiceError } from "../shared/errors.js";
 import { authenticateWith, configPrincipals, principalKey, requireCustomer, requireOrigin, requireScope, requireStation } from "./principals.js";
 import type { Principal } from "./principals.js";
 import { jsonBody, pageLimit, queryInteger, queryTime, send, sendError } from "./transport.js";
@@ -51,6 +60,53 @@ export function createService(options: Options) {
   const transfers = new TransferOffice(store.db, fleet);
   const reconciliation = new Reconciliation(store.db);
   const reports = new OperationReports(store.db, fleet);
+  const disputes = new DisputeDesk(store.db);
+
+  const openDispute: Change = (body, actor) => {
+    const input = openDisputeInput(body);
+    const dispute = disputes.open(input, actor);
+    return action(dispute.id, dispute, {
+      rentalId: dispute.rentalId, origin: dispute.originId, host: dispute.hostId,
+      round: dispute.round, baseFee: dispute.baseFee, status: dispute.status,
+    });
+  };
+
+  const submitDisputeOpinion: Change = (body, actor) => {
+    const input = opinionInput(body);
+    const current = disputes.getDispute(input.disputeId);
+    const party = requirePartyActor(actor, current);
+    const dispute = disputes.submitOpinion(input, party, actor.id);
+    return action(dispute.id, dispute, {
+      party, proposedFee: input.proposedFee, status: dispute.status,
+      agreedAmount: dispute.agreedAmount,
+    });
+  };
+
+  const withdrawDisputeOpinion: Change = (body, actor) => {
+    const input = withdrawOpinionInput(body);
+    const current = disputes.getDispute(input.disputeId);
+    const party = requirePartyActor(actor, current);
+    const dispute = disputes.withdrawOpinion(input, party);
+    return action(dispute.id, dispute, { party, withdrawnAt: input.at, status: dispute.status });
+  };
+
+  const cancelDispute: Change = (body, actor) => {
+    const input = cancelDisputeInput(body);
+    const current = disputes.getDispute(input.id);
+    requirePartyActor(actor, current);
+    const dispute = disputes.cancelDispute(input);
+    return action(dispute.id, dispute, { status: dispute.status, closedAt: dispute.closedAt });
+  };
+
+  const confirmDispute: Change = (body, actor) => {
+    requireScope(actor, "finance");
+    const input = confirmDisputeInput(body);
+    const dispute = disputes.confirmCorrection(input);
+    return action(dispute.id, dispute, {
+      correctionId: dispute.correctionId, delta: dispute.correction?.delta ?? 0,
+      agreedFee: dispute.agreedAmount, periodStart: dispute.correction?.periodStart ?? null,
+    });
+  };
 
   const changes: Record<string, Change> = {
     "/v1/operators": (body, actor) => {
@@ -145,6 +201,25 @@ export function createService(options: Options) {
       const statement = clearing.acknowledge(input.id, input.at);
       return action(input.id, statement, { host: statement.hostId, receivedAt: statement.acknowledgedAt });
     },
+    "/v1/disputes": openDispute,
+    "/v1/dispute": openDispute,
+    "/v1/open-dispute": openDispute,
+    "/v1/fee-disputes": openDispute,
+    "/v1/dispute-opinions": submitDisputeOpinion,
+    "/v1/dispute-opinion": submitDisputeOpinion,
+    "/v1/dispute-reviews": submitDisputeOpinion,
+    "/v1/dispute-review": submitDisputeOpinion,
+    "/v1/submit-dispute-opinion": submitDisputeOpinion,
+    "/v1/dispute-opinion-withdraw": withdrawDisputeOpinion,
+    "/v1/withdraw-dispute-opinion": withdrawDisputeOpinion,
+    "/v1/withdraw-dispute-review": withdrawDisputeOpinion,
+    "/v1/disputes/cancel": cancelDispute,
+    "/v1/cancel-dispute": cancelDispute,
+    "/v1/disputes/confirm": confirmDispute,
+    "/v1/confirm-dispute": confirmDispute,
+    "/v1/confirm-correction": confirmDispute,
+    "/v1/create-correction": confirmDispute,
+    "/v1/issue-correction": confirmDispute,
     "/v1/claims": (body, actor) => {
       const input = openClaimInput(body);
       requireCustomer(actor, input.customerId);
@@ -250,13 +325,80 @@ export function createService(options: Options) {
       requireScope(actor, "finance");
       return clearing.report(needId(query, "originId"), needId(query, "hostId"), queryTime(query, "periodStart"));
     },
+    "/v1/dispute": (query, actor) => {
+      const view = disputes.getDispute(needId(query, "id"));
+      if (actor.scope === "finance") {
+        return view;
+      }
+      if (actor.scope === "origin" && (actor.id === view.originId || actor.id === view.hostId)) {
+        return view;
+      }
+      if (actor.scope === "origin") {
+        missing("费用争议");
+      }
+      forbidden("该角色没有费用争议读取权限");
+    },
+    "/v1/dispute-detail": (query, actor) => reads["/v1/dispute"](query, actor),
+    "/v1/disputes": (query, actor) => {
+      const limit = pageLimit(query);
+      const after = afterId(query);
+      const rentalId = optionalId(query.get("rentalId") ?? query.get("accrualId") ?? undefined, "接收明细");
+      const originId = optionalId(query.get("originId") ?? undefined, "出借方");
+      const hostId = optionalId(query.get("hostId") ?? undefined, "接收方");
+      const status = query.get("status") ?? undefined;
+      if (actor.scope === "finance") {
+        return disputes.listDisputes({ rentalId, originId, hostId, status, after, limit });
+      }
+      if (actor.scope === "origin") {
+        return disputes.listDisputes({ rentalId, originId, hostId, status, after, limit, partyOperatorId: actor.id });
+      }
+      forbidden("该角色没有费用争议读取权限");
+    },
+    "/v1/dispute-worklist": (query, actor) => {
+      requireScope(actor, "origin");
+      return disputes.worklist(actor.id, afterId(query), pageLimit(query));
+    },
+    "/v1/correction": (query, actor) => {
+      const view = disputes.getCorrection(needId(query, "id"));
+      if (actor.scope === "finance") {
+        return view;
+      }
+      if (actor.scope === "origin" && (actor.id === view.originId || actor.id === view.hostId)) {
+        return view;
+      }
+      if (actor.scope === "origin") {
+        missing("修正行");
+      }
+      forbidden("该角色没有修正行读取权限");
+    },
+    "/v1/correction-detail": (query, actor) => reads["/v1/correction"](query, actor),
+    "/v1/corrections": (query, actor) => {
+      const limit = pageLimit(query);
+      const after = afterId(query);
+      const rentalId = optionalId(query.get("rentalId") ?? query.get("accrualId") ?? undefined, "接收明细");
+      const originId = optionalId(query.get("originId") ?? undefined, "出借方");
+      const hostId = optionalId(query.get("hostId") ?? undefined, "接收方");
+      const periodRaw = query.get("periodStart");
+      const periodStart = periodRaw === null ? undefined : queryTime(query, "periodStart");
+      if (actor.scope === "finance") {
+        return disputes.listCorrections({ rentalId, originId, hostId, periodStart, after, limit });
+      }
+      if (actor.scope === "origin") {
+        return disputes.listCorrections({ rentalId, originId, hostId, periodStart, after, limit, partyOperatorId: actor.id });
+      }
+      forbidden("该角色没有修正行读取权限");
+    },
     "/v1/statement": (query, actor) => {
       requireScope(actor, "finance", "origin");
       const statement = clearing.getStatement(needId(query, "id"));
       if (actor.scope === "origin" && actor.id !== statement.originId && actor.id !== statement.hostId) {
         missing("清算单");
       }
-      return { ...statement, verification: reconciliation.checkStatement(statement) };
+      return {
+        ...statement,
+        verification: reconciliation.checkStatement(statement),
+        corrections: disputes.correctionsForStatement(statement.id),
+      };
     },
     "/v1/operation-day": (query, actor) => {
       requireScope(actor, "origin");

@@ -4,6 +4,12 @@ import { invalid } from "./errors.js";
 export const MINUTE = 60_000;
 export const DAY = 24 * 60 * MINUTE;
 export const MAX_EPOCH = Date.UTC(2100, 0, 1);
+const UTC_PLUS_8 = 8 * 60 * MINUTE;
+
+/** 结算日以北京时间零时划分，返回该日零点的 Unix 毫秒。 */
+export function clearingDay(at: number): number {
+  return Math.floor((at + UTC_PLUS_8) / DAY) * DAY - UTC_PLUS_8;
+}
 export type Currency = "CNY" | "HKD" | "MOP";
 export type Region = "GD" | "HK" | "MO";
 export type Json = null | string | number | boolean | Json[] | { [key: string]: Json };

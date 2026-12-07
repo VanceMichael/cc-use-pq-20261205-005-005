@@ -1,4 +1,72 @@
-export const VERSION = 1;
+export const VERSION = 2;
+
+export const DISPUTE_SCHEMA = `
+CREATE TABLE fee_disputes (
+    id TEXT PRIMARY KEY,
+    accrual_id TEXT NOT NULL REFERENCES accruals(rental_id),
+    return_id TEXT NOT NULL REFERENCES returns(id),
+    origin_id TEXT NOT NULL REFERENCES operators(id),
+    host_id TEXT NOT NULL REFERENCES operators(id),
+    currency TEXT NOT NULL CHECK(currency IN ('CNY','HKD','MOP')),
+    original_fee INTEGER NOT NULL CHECK(original_fee>=0),
+    base_fee INTEGER NOT NULL CHECK(base_fee>=0),
+    round INTEGER NOT NULL CHECK(round>=1),
+    reason TEXT NOT NULL,
+    version_ref TEXT,
+    opened_by TEXT NOT NULL,
+    opened_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('open','agreed','confirmed','withdrawn')),
+    agreed_amount INTEGER CHECK(agreed_amount IS NULL OR agreed_amount>=0),
+    agreed_at INTEGER,
+    confirmed_at INTEGER,
+    correction_id TEXT,
+    closed_at INTEGER,
+    CHECK((status IN ('agreed','confirmed')) = (agreed_amount IS NOT NULL)),
+    CHECK((status='confirmed') = (correction_id IS NOT NULL)),
+    CHECK((status='withdrawn') = (closed_at IS NOT NULL))
+) STRICT;
+CREATE INDEX dispute_accrual_round ON fee_disputes(accrual_id,round);
+CREATE INDEX dispute_parties_status ON fee_disputes(origin_id,host_id,status);
+CREATE UNIQUE INDEX dispute_active_accrual ON fee_disputes(accrual_id)
+  WHERE status IN ('open','agreed');
+CREATE TABLE fee_dispute_opinions (
+    dispute_id TEXT NOT NULL REFERENCES fee_disputes(id),
+    party TEXT NOT NULL CHECK(party IN ('origin','host')),
+    operator_id TEXT NOT NULL REFERENCES operators(id),
+    proposed_fee INTEGER NOT NULL CHECK(proposed_fee>=0),
+    version_ref TEXT,
+    note TEXT NOT NULL,
+    submitted_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    withdrawn_at INTEGER,
+    withdraw_note TEXT,
+    PRIMARY KEY(dispute_id,party)
+) STRICT;
+CREATE TABLE fee_corrections (
+    id TEXT PRIMARY KEY,
+    dispute_id TEXT NOT NULL UNIQUE REFERENCES fee_disputes(id),
+    accrual_id TEXT NOT NULL REFERENCES accruals(rental_id),
+    return_id TEXT NOT NULL REFERENCES returns(id),
+    source_statement_id TEXT REFERENCES statements(id),
+    origin_id TEXT NOT NULL REFERENCES operators(id),
+    host_id TEXT NOT NULL REFERENCES operators(id),
+    currency TEXT NOT NULL CHECK(currency IN ('CNY','HKD','MOP')),
+    round INTEGER NOT NULL CHECK(round>=1),
+    base_fee INTEGER NOT NULL CHECK(base_fee>=0),
+    agreed_fee INTEGER NOT NULL CHECK(agreed_fee>=0),
+    delta INTEGER NOT NULL,
+    direction TEXT NOT NULL CHECK(direction IN ('reduce','increase','none')),
+    note TEXT,
+    issued_at INTEGER NOT NULL,
+    period_start INTEGER NOT NULL,
+    CHECK(delta = agreed_fee - base_fee),
+    CHECK((delta<0 AND direction='reduce') OR (delta>0 AND direction='increase')
+      OR (delta=0 AND direction='none'))
+) STRICT;
+CREATE INDEX correction_period ON fee_corrections(origin_id,host_id,period_start);
+CREATE INDEX correction_accrual ON fee_corrections(accrual_id);
+CREATE INDEX correction_statement ON fee_corrections(source_statement_id);
+`;
 
 export const SCHEMA = `
 CREATE TABLE operators (
@@ -184,4 +252,8 @@ CREATE TABLE activity (
     facts_json TEXT NOT NULL CHECK(json_valid(facts_json))
 ) STRICT;
 CREATE INDEX activity_by_subject ON activity(subject,sequence);
+${DISPUTE_SCHEMA}
 `;
+
+// 版本 1 基线库升级到费用争议与修正模型时执行的增量 DDL。
+export const MIGRATION_1_TO_2 = DISPUTE_SCHEMA;

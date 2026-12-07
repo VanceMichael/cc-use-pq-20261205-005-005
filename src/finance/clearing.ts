@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 import { conflict, missing, ServiceError } from "../shared/errors.js";
-import { DAY, divideRounded, epoch, fields, id, MINUTE, safeAdd } from "../shared/values.js";
+import { DAY, clearingDay, divideRounded, epoch, fields, id, safeAdd } from "../shared/values.js";
 import type { Currency } from "../shared/values.js";
 import type { RoamingRules, Rate } from "../network/agreements.js";
 import type { FleetCatalog } from "../network/catalog.js";
 import type { Rental, ReturnReceipt } from "../rentals/lifecycle.js";
 
-const UTC_PLUS_8 = 8 * 60 * MINUTE;
+export { clearingDay };
 
 export interface Accrual {
   rentalId: string;
@@ -32,10 +32,6 @@ export interface Statement {
   total: number;
   createdAt: number;
   acknowledgedAt: number | null;
-}
-
-export function clearingDay(at: number): number {
-  return Math.floor((at + UTC_PLUS_8) / DAY) * DAY - UTC_PLUS_8;
 }
 
 export function closeInput(value: unknown) {
@@ -136,6 +132,15 @@ export class ClearingDesk {
     this.fleet.getOperator(hostId);
     const entries = this.bilateral(originId, hostId, periodStart, periodStart + DAY);
     const unsettled = entries.filter(entry => entry.statementId === null);
+    const holds = this.activeHolds();
+    const heldEntries = unsettled
+      .filter(entry => holds.has(entry.rentalId))
+      .map(entry => ({ ...entry, dispute: holds.get(entry.rentalId)! }));
+    const heldIds = new Set(heldEntries.map(entry => entry.rentalId));
+    const issuableEntries = unsettled.filter(entry => !heldIds.has(entry.rentalId) && entry.fee !== null);
+    const totalIssuable = issuableEntries.reduce((sum, entry) => safeAdd(sum, entry.fee ?? 0), 0);
+    const totalHeld = heldEntries.reduce((sum, entry) => safeAdd(sum, entry.fee ?? 0), 0);
+    const corrections = this.periodCorrections(originId, hostId, periodStart);
     return {
       originId,
       hostId,
@@ -145,8 +150,56 @@ export class ClearingDesk {
       pendingRates: unsettled.filter(entry => entry.fee === null).map(entry => entry.rentalId),
       statemented: entries.filter(entry => entry.statementId !== null).length,
       totalOpen: unsettled.reduce((sum, entry) => safeAdd(sum, entry.fee ?? 0), 0),
-      entries,
+      totalIssuable,
+      totalHeld,
+      issuableEntries,
+      heldEntries,
+      corrections,
+      entries: entries.map(entry => {
+        const hold = holds.get(entry.rentalId);
+        return hold ? { ...entry, disputeId: hold.disputeId, disputeStatus: hold.status } : entry;
+      }),
     };
+  }
+
+  private activeHolds(): Map<string, { disputeId: string; status: string; agreedAmount: number | null }> {
+    const rows = this.db.prepare(`SELECT accrual_id AS rentalId,id AS disputeId,status,
+        agreed_amount AS agreedAmount FROM fee_disputes WHERE status IN ('open','agreed')`).all() as
+      Record<string, unknown>[];
+    const map = new Map<string, { disputeId: string; status: string; agreedAmount: number | null }>();
+    for (const row of rows) {
+      map.set(String(row.rentalId), {
+        disputeId: String(row.disputeId),
+        status: String(row.status),
+        agreedAmount: row.agreedAmount === null ? null : Number(row.agreedAmount),
+      });
+    }
+    return map;
+  }
+
+  private periodCorrections(originId: string, hostId: string, periodStart: number) {
+    const rows = this.db.prepare(`SELECT id,dispute_id AS disputeId,accrual_id AS rentalId,return_id AS returnId,
+        source_statement_id AS sourceStatementId,currency,round,base_fee AS baseFee,agreed_fee AS agreedFee,
+        delta,direction,note,issued_at AS issuedAt,period_start AS periodStart
+      FROM fee_corrections WHERE origin_id=? AND host_id=? AND period_start=? ORDER BY issued_at,id`)
+      .all(originId, hostId, periodStart) as Record<string, unknown>[];
+    return rows.map(row => ({
+      id: String(row.id),
+      correctionId: String(row.id),
+      disputeId: String(row.disputeId),
+      rentalId: String(row.rentalId),
+      returnId: String(row.returnId),
+      sourceStatementId: row.sourceStatementId === null ? null : String(row.sourceStatementId),
+      currency: String(row.currency),
+      round: Number(row.round),
+      baseFee: Number(row.baseFee),
+      agreedFee: Number(row.agreedFee),
+      delta: Number(row.delta),
+      direction: String(row.direction),
+      note: row.note === null ? null : String(row.note),
+      issuedAt: Number(row.issuedAt),
+      periodStart: Number(row.periodStart),
+    }));
   }
 
   createStatement(input: ReturnType<typeof closeInput>) {
@@ -160,13 +213,15 @@ export class ClearingDesk {
     if (current.pendingRates.length) {
       conflict("pending_rates", "仍有无法折算的入柜费用", { rentals: current.pendingRates });
     }
-    const entries = current.entries.filter(entry => entry.statementId === null);
+    const entries = current.issuableEntries;
     if (entries.length === 0) {
-      conflict("nothing_to_clear", "这一结算日没有未出单接收费");
+      conflict("nothing_to_clear", current.heldEntries.length
+        ? "该结算日的未出单接收明细均在费用争议处理中，须等结论后出单"
+        : "这一结算日没有未出单接收费", { held: current.heldEntries.map(entry => entry.rentalId) });
     }
     this.db.prepare("INSERT INTO statements VALUES(?,?,?,?,?,?,?,?,NULL)").run(
       input.id, input.originId, input.hostId, current.currency, current.periodStart,
-      current.periodEnd, current.totalOpen, input.at,
+      current.periodEnd, current.totalIssuable, input.at,
     );
     const bind = this.db.prepare("UPDATE accruals SET statement_id=? WHERE rental_id=? AND statement_id IS NULL");
     for (const entry of entries) {
